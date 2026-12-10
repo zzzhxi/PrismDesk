@@ -1,6 +1,22 @@
-# PrismDesk · 创意对话独立工作区
+# PrismDesk
 
-**PrismDesk** 是零第三方依赖的独立多轮图文/视频创意对话桌面与 Web 工作区，基于 Node.js 原生能力与本机 Chrome / Edge / Chromium 运行，支持 **Windows 免安装桌面启动**、**Linux 桌面窗口** 与 **Linux 服务端部署**。
+> **基于 Muse（`muse.ai`）逆向封装的独立多轮图文/视频创意对话工作台 · 零第三方依赖 · 桌面与服务端双形态**
+
+**PrismDesk** 是一个面向 **[Muse](https://muse.ai/)** 逆向封装的独立桌面与 Web 创意工作区，基于原生 Node.js（20.11+）与本地 Chrome / Edge CDP 自动化驱动 **Muse** 完成文生图、文生视频与多轮上下文连续创作。整个项目**不依赖任何第三方 npm 包（无 `node_modules`）**，既可作为 Windows 免安装绿色桌面应用双击即用，也可部署在 Linux 服务器上配合 Nginx 长期运行。
+
+## 核心特性
+
+- **驱动 Muse 进行多轮图文与视频创作**
+  - 通过本地无头浏览器 CDP 对接 `muse.ai`，支持文生图、文生视频与多轮上下文追问，同时支持上传图片、视频、音频、PDF/Word 作为参考素材。
+  - 生成结果支持灯箱大图预览、一键**「作参考」**继续基于 Muse 二创，以及一键**「保存到导出目录」**（支持自定义本地路径）。
+- **Muse 多账号池、自动保活与官网额度调度**
+  - 配套 Chrome/Edge 扩展（`extension/`，Manifest V3），一键导出当前登录的 `muse.ai` 会话 Cookie（含 `HttpOnly`），支持单条、批量文本及 `accounts.json` 导入。
+  - 内置后台自动保活（定时刷新 Muse 会话与唤醒 VM、保存轮换 Cookie）与空闲自动检测 Muse 官网额度，配合额度耗尽冷却隔离与可配置并发调度，减少人工切号与掉线中断。
+- **桌面免安装与 Linux 服务端双运行形态**
+  - **桌面应用模式**：自动拉起本地服务并打开无地址栏独立窗口（`--app=`），支持 Windows 无黑框双击启动（`PrismDesk.vbs`）及放入 `runtime\node.exe` 实现免安装便携分发，关闭窗口自动回收后台服务。
+  - **服务端部署模式**：提供开箱可用的 `systemd` 服务与 Nginx（HTTP / HTTPS / 子路径反代）部署模板，支持从现有 LumaVision 数据目录平滑迁移账号池与历史对话。
+- **数据本地隔离与访问保护**
+  - 对话记录、媒体库、账号池与浏览器配置全部保存在本地 `data/`（支持 `PRISMDESK_STORAGE_ROOT` 自定义目录），本地单机使用免登录，局域网/公网部署可通过 `PRISMDESK_ACCESS_PASSWORD` 一键开启密码登录与同源校验。
 
 ## 目录结构
 
