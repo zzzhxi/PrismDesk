@@ -1,0 +1,25 @@
+[Unit]
+Description=PrismDesk Creative Workspace
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=prismdesk
+Group=prismdesk
+WorkingDirectory=/opt/prismdesk
+EnvironmentFile=/etc/prismdesk/prismdesk.env
+Environment=PRISMDESK_STORAGE_ROOT=/var/lib/prismdesk
+ExecStart=/usr/local/bin/node /opt/prismdesk/server.mjs
+StateDirectory=prismdesk
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+data/
+runtime/
+test-results/
+node_modules/
+.env
+.env.*
+!.env.example
+*.log
+.tmp_*
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+.workbuddy

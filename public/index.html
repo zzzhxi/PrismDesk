@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PrismDesk · 创意对话</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="muse-chat.css">
+</head>
+<body>
+  <div id="prism-login" class="prism-login-wrap" hidden>
+    <form class="prism-login-card" data-login-form>
+      <div class="prism-brand-row">
+        <span class="prism-brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 3 21 19H3L12 3Z"/><path d="M12 3v16M7.5 11.5 21 19"/></svg>
+        </span>
+        <div>
+          <p class="eyebrow">PRISMDESK WORKSPACE</p>
+          <h1>PrismDesk 创意对话</h1>
+        </div>
+      </div>
+      <p class="generation-help">当前实例已启用访问保护，请输入访问密码进入工作区。</p>
+      <label class="field">
+        访问密码
+        <input type="password" name="password" autocomplete="current-password" placeholder="请输入访问密码" required>
+      </label>
+      <button type="submit" class="button dark prism-login-submit">进入工作区</button>
+      <p class="auth-feedback" role="status" data-login-status></p>
+    </form>
+  </div>
+
+  <main id="prism-workspace" class="prism-workspace"></main>
+
+  <dialog id="generation-settings" closedby="any" aria-labelledby="generation-settings-title"></dialog>
+  <dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-title"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

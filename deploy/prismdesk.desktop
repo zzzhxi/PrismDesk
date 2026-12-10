@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PrismDesk
+Comment=PrismDesk 创意对话桌面工作区
+Exec=/opt/prismdesk/start-linux-desktop.sh
+Path=/opt/prismdesk
+Terminal=false
+Categories=Graphics;Utility;
