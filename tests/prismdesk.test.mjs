@@ -1,11 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../server.mjs';
-import { findChromiumBinary, getChromiumCandidates } from '../lib/muse-engine.mjs';
+import { createMuseAccounts } from '../lib/muse-accounts.mjs';
+import {
+  extractMuseReplyMedia,
+  filterNewAttachments,
+  findChromiumBinary,
+  getChromiumCandidates,
+  referenceFileName,
+  validateAttachment,
+  waitForMuseReply
+} from '../lib/muse-engine.mjs';
 
 const testRootParent = resolve('test-results');
 await mkdir(testRootParent, { recursive: true });
@@ -256,4 +265,203 @@ test('getChromiumCandidates prioritizes Chrome ahead of Edge and Chromium', () =
   const fallbackIdx = candidates.findIndex(p => /(?:msedge\.exe|chromium(?:-browser)?|microsoft-edge)$/i.test(p));
   assert.ok(chromeIdx >= 0, 'should include Chrome candidate');
   assert.ok(fallbackIdx > chromeIdx, 'Chrome candidate should precede Edge/Chromium fallback');
+});
+
+test('account acquire releases busy lock when stats persistence fails', async t => {
+  const root = await mkdtemp(join(testRootParent, 'prismdesk-claim-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = createMuseAccounts(root);
+  await store.importAccounts({ mode: 'single', label: 'A', cookieText: 'hatch_sess=fixture' });
+  const account = await store.acquire();
+  store.release(account.id);
+
+  const accountsPath = join(root, 'muse', 'accounts.json');
+  for (const accountId of [account.id, null]) {
+    await rename(accountsPath, accountsPath + '.saved');
+    await mkdir(accountsPath);
+    await assert.rejects(store.acquire({ accountId }));
+    await rename(accountsPath, accountsPath + '.' + (accountId || 'auto'));
+    await rename(accountsPath + '.saved', accountsPath);
+    assert.equal((await store.getPublic(account.id)).busy, false);
+    assert.equal((await store.acquire({ accountId })).id, account.id);
+    store.release(account.id);
+  }
+});
+
+test('PrismDesk accepts arbitrary reference files as download-only attachments and supports assistant file replies, missing count, and videoCount', async t => {
+  let receivedRefs = null;
+  let turnIndex = 0;
+
+  const mockDriver = {
+    async runTurn({ attachments }) {
+      turnIndex++;
+      if (turnIndex === 1) {
+        receivedRefs = await Promise.all(attachments.map(async a => [a.name, await readFile(a.path)]));
+        const tmpDir = await mkdtemp(join(testRootParent, 'prismdesk-file-reply-'));
+        const docPath = join(tmpDir, 'report.bin');
+        await writeFile(docPath, Buffer.from('# Muse 报告\n'));
+        const expiredRes = await extractMuseReplyMedia(
+          { async js() { return false; } },
+          [{ previewVideo: true, previewIndex: 0, src: 'blob:expired' }],
+          tmpDir
+        );
+        return {
+          threadUrl: 'https://muse.ai/thread/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          museBubbleCount: 1,
+          text: '已生成文档附件',
+          downloadDir: tmpDir,
+          missing: expiredRes.missing,
+          media: [
+            {
+              tempPath: docPath,
+              type: 'document',
+              mime: 'application/octet-stream',
+              name: '分镜脚本.md'
+            }
+          ]
+        };
+      }
+      const tmpDir = await mkdtemp(join(testRootParent, 'prismdesk-vid-reply-'));
+      const vidPath = join(tmpDir, 'clip.mp4');
+      await writeFile(vidPath, Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]));
+      return {
+        threadUrl: 'https://muse.ai/thread/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        museBubbleCount: 2,
+        text: '一段 14 秒视频',
+        downloadDir: tmpDir,
+        missing: 0,
+        media: [
+          {
+            tempPath: vidPath,
+            mime: 'video/mp4',
+            name: 'clip.mp4',
+            duration: 14
+          }
+        ]
+      };
+    }
+  };
+
+  const { app, baseUrl } = await setupApp(t, { driver: mockDriver });
+  await app.museChat.accounts.importAccounts({ mode: 'batch', batchText: '主号 | hatch_sess=fixture-a' });
+
+  const threadRes = await fetch(`${baseUrl}/api/muse-chat/threads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '文件与视频测试' })
+  });
+  const { thread } = await threadRes.json();
+
+  const files = [
+    ['分镜.md', 'text/markdown', '# 场景'],
+    ['notes.zip', 'application/zip', 'PK\x03\x04archive'],
+    ['diagram.svg', 'image/svg+xml', '<svg></svg>'],
+    ['source.html', 'text/html', '<html>sample</html>'],
+    ['no-extension', '', 'plain text']
+  ];
+  const fd = new FormData();
+  fd.append('metadata', JSON.stringify({ text: '' }));
+  for (const [name, type, data] of files) fd.append('files', new File([data], name, { type }));
+
+  const send1 = await fetch(`${baseUrl}/api/muse-chat/threads/${thread.id}/messages`, { method: 'POST', body: fd });
+  assert.equal(send1.status, 202);
+  const send1Body = await send1.json();
+
+  let state1 = null;
+  for (let i = 0; i < 40; i++) {
+    const cur = await fetch(`${baseUrl}/api/muse-chat/threads/${thread.id}`).then(r => r.json());
+    if (cur.thread.status === 'idle') { state1 = cur; break; }
+    await delay(25);
+  }
+  assert.ok(state1);
+  assert.deepEqual(receivedRefs, files.map(([name, , data]) => [name, Buffer.from(data)]));
+
+  // User uploaded opaque files served download-only and excluded from admin media library
+  assert.equal(app.museChat.listGeneratedMedia('', 1).total, 0);
+  for (const [i, att] of send1Body.userMessage.attachments.entries()) {
+    assert.equal(att.type, 'document');
+    const r = await fetch(`${baseUrl}${att.url}`);
+    assert.equal(await r.text(), files[i][2]);
+    assert.equal(r.headers.get('content-type'), 'application/octet-stream');
+    assert.match(r.headers.get('content-disposition'), /^attachment;/);
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  }
+
+  // Assistant document attachment does not consume quota & preserves missing attachment notice
+  const reply1 = state1.thread.messages.at(-1);
+  assert.equal(reply1.stage, 'completed');
+  assert.match(reply1.error, /有 1 个 Muse 附件未能读取/);
+  assert.equal(reply1.attachments.length, 1);
+  assert.equal(reply1.attachments[0].type, 'document');
+  assert.equal(reply1.attachments[0].name, '分镜脚本.md');
+  assert.equal(reply1.usage.images, 0);
+  assert.equal(reply1.usage.videos, 0);
+  const docResp = await fetch(`${baseUrl}${reply1.attachments[0].url}`);
+  assert.equal(await docResp.text(), '# Muse 报告\n');
+  assert.equal(docResp.headers.get('content-type'), 'application/octet-stream');
+  assert.match(docResp.headers.get('content-disposition'), /^attachment;/);
+
+  // Turn 2: video billing separates videoCount (1 clip) from videos (2 x 10s quota units)
+  const send2 = await fetch(`${baseUrl}/api/muse-chat/threads/${thread.id}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: '生成一段 14 秒视频' })
+  });
+  assert.equal(send2.status, 202);
+  for (let i = 0; i < 40; i++) {
+    const cur = await fetch(`${baseUrl}/api/muse-chat/threads/${thread.id}`).then(r => r.json());
+    if (cur.thread.status === 'idle') break;
+    await delay(25);
+  }
+  const runs = await fetch(`${baseUrl}/api/admin/muse-chat/runs?status=completed`).then(r => r.json());
+  const videoRun = runs.items.find(item => item.videos === 2);
+  assert.ok(videoRun, 'should record 14s video as 2 quota units');
+  assert.equal(videoRun.videoCount, 1);
+});
+
+test('validateAttachment rejects spoofed image extensions and engine helpers handle fileCard, previewVideo, and Windows filenames', async t => {
+  const dir = await mkdtemp(join(testRootParent, 'prismdesk-engine-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const forged = join(dir, 'bad.png');
+  await writeFile(forged, '<html><script>alert(1)</script></html>');
+  await assert.rejects(validateAttachment(forged, 'image/png', 'bad.png'), err => err.status === 415);
+  await assert.rejects(validateAttachment(forged, 'application/octet-stream', 'bad.png'), err => err.status === 415);
+
+  const markdown = join(dir, 'notes.md');
+  await writeFile(markdown, '# notes');
+  const validated = await validateAttachment(markdown, 'text/markdown', 'notes.md');
+  assert.equal(validated.kind, 'document');
+  assert.equal(validated.mime, 'application/octet-stream');
+  assert.equal(validated.ext, '.bin');
+
+  assert.equal(referenceFileName('C:\\tmp\\con.txt'), '_con.txt');
+  assert.equal(referenceFileName('path/to/分镜:1?.md'), '分镜_1_.md');
+
+  const filtered = filterNewAttachments([
+    { tid: 'hatch-chat-attachment-presentation-file', fileCard: 'hatch-chat-file-card-61' },
+    { tid: 'hatch-chat-attachment-presentation-video', previewVideo: true, src: 'poster-new' },
+    { tid: 'hatch-chat-attachment-presentation-video', previewVideo: true, src: 'poster-old' }
+  ], new Set(['poster-old']));
+  assert.equal(filtered.length, 2);
+
+  let pending = true;
+  const page = {
+    async js(source) {
+      if (source.startsWith('(function(baseAgentCount,')) {
+        return JSON.stringify({ totalBubbles: 1, text: 'rendering', hasStop: false });
+      }
+      if (source.startsWith('(function(baseUserCount)')) {
+        return JSON.stringify(pending ? [{ tid: 'hatch-chat-attachment-presentation-video', src: 'blob:placeholder' }] : []);
+      }
+      return '';
+    }
+  };
+  await assert.rejects(
+    waitForMuseReply(page, { baseUserCount: 0, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 300 }),
+    err => /超时/.test(err.message)
+  );
+  pending = false;
+  const done = await waitForMuseReply(page, { baseUserCount: 0, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 4000 });
+  assert.equal(done.lastText, 'rendering');
 });

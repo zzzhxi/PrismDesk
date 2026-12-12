@@ -13,7 +13,7 @@ const STAGE_LABELS = {
   preparing: '准备浏览器与登录态…',
   sending: '正在向 Muse 发送内容…',
   waiting: 'Muse 正在生成回复…',
-  downloading: '正在保存生成媒体…',
+  downloading: '正在保存回复附件…',
   completed: '已完成',
   failed: '生成失败',
   cancelled: '已停止'
@@ -250,6 +250,11 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   let mounted = false;
   let hostEl = null;
   let mountSeq = 0;
+  const referenceDownloads = new Set();
+  function cancelReferenceDownloads() {
+    for (const controller of referenceDownloads) controller.abort();
+    referenceDownloads.clear();
+  }
   let pollTimer = null;
   let statusData = null;
   let threads = [];
@@ -402,7 +407,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
   function addFilesToPending(fileList) {
     const incoming = Array.from(fileList || []).filter(Boolean);
-    if (!incoming.length) return;
+    if (!incoming.length) return 0;
+    const before = pendingFiles.length;
     let totalBytes = pendingFiles.reduce((s, item) => s + item.file.size, 0);
     for (const file of incoming) {
       if (pendingFiles.length >= MAX_FILES) {
@@ -429,6 +435,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
     renderPendingFiles();
     updateComposerControls();
+    return pendingFiles.length - before;
   }
 
   function renderQuotaCard() {
@@ -551,9 +558,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       docLink.className = 'mc-doc-chip';
       docLink.href = url;
       docLink.download = att.name || '附件';
-      docLink.innerHTML = mcIcon('file');
+      docLink.innerHTML = mcIcon(isAssistant ? 'download' : 'file');
       const nameSpan = document.createElement('span');
-      nameSpan.textContent = `${att.name || '附件'} (${formatBytes(att.size)})`;
+      nameSpan.textContent = `${isAssistant ? '下载 ' : ''}${att.name || '附件'} (${formatBytes(att.size)})`;
+      docLink.title = nameSpan.textContent;
       docLink.append(nameSpan);
       card.append(docLink);
     }
@@ -598,19 +606,24 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
       refBtn.className = 'button soft';
       refBtn.innerHTML = `${mcIcon('image')}<span>作参考</span>`;
       refBtn.addEventListener('click', async () => {
+        const controller = new AbortController();
+        const epoch = session().epoch, seq = mountSeq, threadId = activeThread?.id;
+        const current = () => mounted && !controller.signal.aborted && seq === mountSeq &&
+          session().epoch === epoch && threadId === activeThread?.id;
+        referenceDownloads.add(controller);
         refBtn.disabled = true;
         try {
-          const resp = await fetch(url, { cache: 'no-store' });
+          const resp = await fetch(url, { cache: 'no-store', signal: controller.signal });
           if (!resp.ok) throw new Error('读取媒体失败');
           const blob = await resp.blob();
           const file = new File([blob], att.name || `muse-ref.${att.type === 'video' ? 'mp4' : 'png'}`, {
             type: att.mime || blob.type || (att.type === 'video' ? 'video/mp4' : 'image/png')
           });
-          addFilesToPending([file]);
-          toast('已添加到下一轮参考素材。');
+          if (current() && addFilesToPending([file])) toast('已添加到下一轮参考素材。');
         } catch (err) {
-          toast(err.message || '添加到参考素材失败。');
+          if (current()) toast(err.message || '添加到参考素材失败。');
         } finally {
+          referenceDownloads.delete(controller);
           refBtn.disabled = false;
         }
       });
@@ -715,7 +728,9 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
           }
           const note = document.createElement('div');
           note.className = 'mc-usage-note';
-          note.textContent = parts.length ? `本轮消耗额度：${parts.join(' · ')}` : '纯文字回复（不扣额度）';
+          const hasFiles = msg.attachments?.some(att => att.type === 'document');
+          note.textContent = parts.length ? `本轮消耗额度：${parts.join(' · ')}`
+            : hasFiles ? '文件下载不扣图片或视频额度' : '纯文字回复（不扣额度）';
           bubble.append(note);
 
           const hiddenParts = [];
@@ -839,7 +854,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     }
 
     if (countEl) {
-      countEl.textContent = pendingFiles.length ? `已附 ${pendingFiles.length}/${MAX_FILES} 个素材` : '支持图片/视频(≤120s)/音频/PDF/Word，单文件 ≤40MB';
+      countEl.textContent = pendingFiles.length ? `已附 ${pendingFiles.length}/${MAX_FILES} 个素材` : '格式以 Muse 支持为准，单文件 ≤40 MB，视频 ≤120 秒';
     }
 
     const blocked = isUnavailable || serviceBlocked || noAccount || bothZero;
@@ -888,6 +903,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   async function selectThread(threadId, { resetScroll = false } = {}) {
+    cancelReferenceDownloads();
     const seq = ++mountSeq;
     clearPoll();
     try {
@@ -912,6 +928,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
   }
 
   async function createNewThread({ switchTo = true } = {}) {
+    if (switchTo) cancelReferenceDownloads();
     const seq = switchTo ? ++mountSeq : mountSeq;
     try {
       const data = await apiJson('api/muse-chat/threads', { method: 'POST', body: {} });
@@ -1060,10 +1077,10 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <div class="mc-composer">
           <div class="mc-pending-files" data-mc-pending hidden></div>
           <div class="mc-composer-box">
-            <textarea rows="2" maxlength="${MAX_PROMPT_CHARS}" placeholder="直接对 Muse 描述想要的画面、视频镜头，或粘贴/拖入参考图…（Enter 发送，Shift+Enter 换行）" data-mc-input></textarea>
+            <textarea rows="2" maxlength="${MAX_PROMPT_CHARS}" placeholder="向 Muse 发送消息，也可以粘贴或拖入参考文件…（Enter 发送，Shift+Enter 换行）" data-mc-input></textarea>
             <div class="mc-composer-bar">
               <div class="mc-composer-left">
-                <input type="file" hidden multiple accept="image/*,video/*,audio/*,.pdf,.doc,.docx" data-mc-file-input>
+                <input type="file" hidden multiple data-mc-file-input>
                 <button type="button" class="button soft mc-attach-btn" data-mc-attach>${mcIcon('paperclip')}<span>添加参考素材</span></button>
                 <span class="mc-file-hint" data-mc-file-count></span>
               </div>
@@ -1267,7 +1284,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
     const { user, epoch } = session();
 
     if (!user) {
-      hostEl.innerHTML = `<div class="page-wrap"><div class="page-empty">${navIcon('message-square')}<h3>登录后使用 Muse 对话</h3><p>直接向 Muse 发送文字与参考图，生成记录会自动保存在你的私有对话空间中。</p><button type="button" class="button dark" data-mc-login>登录 / 注册</button></div></div>`;
+      hostEl.innerHTML = `<div class="page-wrap"><div class="page-empty">${navIcon('message-square')}<h3>登录后使用 Muse 对话</h3><p>直接向 Muse 发送文字与参考文件，生成记录会自动保存在你的私有对话空间中。</p><button type="button" class="button dark" data-mc-login>登录 / 注册</button></div></div>`;
       hostEl.querySelector('[data-mc-login]')?.addEventListener('click', () => login?.());
       return;
     }
@@ -1306,6 +1323,7 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
 
   function unmount() {
     mounted = false;
+    cancelReferenceDownloads();
     mountSeq++;
     clearPoll();
     closeLightbox();
@@ -1380,7 +1398,8 @@ export function createMuseChatUI({ session, escape, toast, confirmAction, icon, 
         <dl><div><dt>用户 ID</dt><dd>${esc(item.userId)}</dd></div><div><dt>Muse 账号</dt><dd>${esc(item.accountLabel || '—')}</dd></div>
         <div><dt>耗时</dt><dd>${spent}</dd></div>${deletion ? `<div><dt>站内会话 ID</dt><dd>${esc(item.threadId)}</dd></div>
         ${item.remoteThreadId ? `<div><dt>官网会话 ID</dt><dd>${esc(item.remoteThreadId)}</dd></div>` : ''}`
-          : `<div><dt>出件</dt><dd>${item.images} 图 / ${item.videos} 视频</dd></div>`}</dl>
+          : `<div><dt>出件</dt><dd>${item.images} 张图${Number.isInteger(item.videoCount) ? ' / ' + item.videoCount + ' 段视频' : ''}</dd></div>
+          <div><dt>视频额度</dt><dd>${item.videos} 个</dd></div>`}</dl>
         ${item.reason ? `<p class="mc-library-reason">${esc(item.reason)}</p>` : ''}
       </li>`;
     }
