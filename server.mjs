@@ -143,7 +143,7 @@ function cookieValue(req, name) {
   return null;
 }
 
-async function serveFile(req, res, file, size, mtimeMs, { cacheInMemory = false, mime: explicitMime } = {}) {
+async function serveFile(req, res, file, size, mtimeMs, { cacheInMemory = false, mime: explicitMime, openStream } = {}) {
   const mime = explicitMime || MIME_TYPES[extname(file)] || 'application/octet-stream';
   const headers = {
     'Content-Type': mime,
@@ -212,7 +212,7 @@ async function serveFile(req, res, file, size, mtimeMs, { cacheInMemory = false,
       res.end();
       return;
     }
-    const stream = createReadStream(file);
+    const stream = openStream ? openStream({}) : createReadStream(file);
     const compressor = compressorFor(encoding);
     stream.on('error', () => res.destroy());
     compressor.on('error', () => res.destroy());
@@ -229,7 +229,7 @@ async function serveFile(req, res, file, size, mtimeMs, { cacheInMemory = false,
     res.end();
     return;
   }
-  const stream = createReadStream(file, { start, end });
+  const stream = openStream ? openStream({ start, end }) : createReadStream(file, { start, end });
   stream.on('error', () => res.destroy());
   res.on('close', () => stream.destroy());
   stream.pipe(res);

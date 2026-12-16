@@ -105,6 +105,7 @@ test('PrismDesk default local mode enables workspace, imports accounts, chats, a
   // 2. Default config enabled=true
   const status0 = await fetch(`${baseUrl}/api/muse-chat/status`).then(r => r.json());
   assert.equal(status0.enabled, true);
+  assert.deepEqual(status0.pool, { healthy: 0, enabled: 0 });
 
   // 3. Import account cookie
   const impRes = await fetch(`${baseUrl}/api/admin/muse-chat/accounts`, {
@@ -449,7 +450,7 @@ test('validateAttachment rejects spoofed image extensions and engine helpers han
   const page = {
     async js(source) {
       if (source.startsWith('(function(baseAgentCount,')) {
-        return JSON.stringify({ totalBubbles: 1, text: 'rendering', hasStop: false });
+        return JSON.stringify({ totalBubbles: 1, text: pending ? 'rendering' : 'Render complete.', hasStop: false });
       }
       if (source.startsWith('(function(baseUserCount)')) {
         return JSON.stringify(pending ? [{ tid: 'hatch-chat-attachment-presentation-video', src: 'blob:placeholder' }] : []);
@@ -463,5 +464,91 @@ test('validateAttachment rejects spoofed image extensions and engine helpers han
   );
   pending = false;
   const done = await waitForMuseReply(page, { baseUserCount: 0, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 4000 });
-  assert.equal(done.lastText, 'rendering');
+  assert.equal(done.lastText, 'Render complete.');
+});
+
+test('waitForMuseReply enforces auth invalidation, tool approval safety, incomplete stability and abort signal', { timeout: 25_000 }, async () => {
+  const { waitForMuseReply, MuseAuthError, MuseGenerationError, MuseCancelledError } = await import('../lib/muse-engine.mjs');
+
+  const makePage = stateGetter => {
+    const calls = { approved: 0, stopped: false };
+    return {
+      calls,
+      async js(expr) {
+        const s = String(expr);
+        if (s.includes('function(baseAgentCount,')) {
+          return JSON.stringify(stateGetter(calls));
+        }
+        if (s.includes('function(baseUserCount)')) {
+          return '[]';
+        }
+        if (s.includes('__findStopButton')) {
+          calls.stopped = true;
+          return null;
+        }
+        if (s.includes('extraDangerKeywords')) {
+          calls.approved++;
+          return 'approved';
+        }
+        return null;
+      }
+    };
+  };
+
+  // 1. authInvalid -> MuseAuthError
+  await assert.rejects(() => waitForMuseReply(
+    makePage(() => ({ path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 0, text: '', tail: '', hasStop: false, authInvalid: true })),
+    { threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0, timeoutMs: 5000 }
+  ), MuseAuthError);
+
+  // 2. Dangerous tool approval blocked even when autoApproveSafeTools=true
+  await assert.rejects(() => waitForMuseReply(
+    makePage(() => ({
+      path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 1, text: 'Wait', tail: 'Wait', hasStop: true,
+      pendingApproval: { detected: true, dangerous: true, label: 'Delete workspace' }
+    })),
+    { threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0, timeoutMs: 5000, autoApproveSafeTools: true }
+  ), MuseGenerationError);
+
+  // 3. Safe tool auto-approved -> settles with final text
+  const safePage = makePage(c => {
+    const needApproval = c.approved === 0;
+    return {
+      path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 1,
+      text: needApproval ? '' : 'Clean answer.', tail: 'Clean answer.',
+      hasStop: needApproval, lastDomMutAgeMs: 5000,
+      pendingApproval: needApproval ? { detected: true, dangerous: false, label: 'Run search' } : { detected: false }
+    };
+  });
+  const safeRes = await waitForMuseReply(safePage, {
+    threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0,
+    timeoutMs: 8000, autoApproveSafeTools: true
+  });
+  assert.equal(safePage.calls.approved, 1);
+  assert.equal(safeRes.lastText, 'Clean answer.');
+
+  // 4. Incomplete transient phrase ('Searching') waits beyond 10 ticks before settling at 18 ticks
+  let ticksTransient = 0;
+  const transRes = await waitForMuseReply(
+    makePage(() => {
+      ticksTransient++;
+      return {
+        path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 1,
+        text: 'Searching', tail: 'Searching', hasStop: false, lastDomMutAgeMs: 5000
+      };
+    }),
+    { threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0, timeoutMs: 12_000 }
+  );
+  assert.ok(ticksTransient >= 18, `expected >= 18 ticks, got ${ticksTransient}`);
+  assert.equal(transRes.lastText, 'Searching');
+
+  // 5. AbortSignal stops and throws MuseCancelledError
+  const ctrl = new AbortController();
+  ctrl.abort();
+  const abortPage = makePage(() => ({ path: '/thread/x', href: 'https://muse.ai/thread/x', totalBubbles: 0, text: '', tail: '', hasStop: false }));
+  await assert.rejects(() => waitForMuseReply(abortPage, {
+    threadUrl: 'https://muse.ai/thread/x', baselineSrcs: new Set(), baseUserCount: 0, baseAgentCount: 0,
+    timeoutMs: 5000, signal: ctrl.signal
+  }), MuseCancelledError);
+  assert.equal(abortPage.calls.stopped, true);
 });

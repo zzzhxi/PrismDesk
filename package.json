@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server.mjs",
     "desktop": "node desktop.mjs",
-    "check": "node --check server.mjs && node --check desktop.mjs && node --check lib/http-utils.mjs && node --check lib/access-auth.mjs && node --check lib/scheduler.mjs && node --check lib/muse-cdp.mjs && node --check lib/muse-accounts.mjs && node --check lib/muse-engine.mjs && node --check lib/muse-quota.mjs && node --check lib/muse-operations.mjs && node --check lib/muse-chat.mjs && node --check lib/muse-chat-routes.mjs && node --check public/app.js && node --check public/muse-chat-ui.js",
+    "check": "node --check server.mjs && node --check desktop.mjs && node --check lib/http-utils.mjs && node --check lib/access-auth.mjs && node --check lib/scheduler.mjs && node --check lib/muse-cdp.mjs && node --check lib/muse-accounts.mjs && node --check lib/muse-engine.mjs && node --check lib/muse-quota.mjs && node --check lib/muse-operations.mjs && node --check lib/write-lock.mjs && node --check lib/muse-skills-zip.mjs && node --check lib/muse-skills.mjs && node --check lib/muse-chat.mjs && node --check lib/muse-chat-routes.mjs && node --check public/app.js && node --check public/muse-chat-ui.js",
     "test": "node --test tests/*.test.mjs"
   }
 }
