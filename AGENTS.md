@@ -4,7 +4,7 @@
 
 - PrismDesk 是独立的 Muse 桌面与 Web 工作区。使用 Node.js 20.11+、原生 ESM 和 `node:test`，不引入第三方 npm 依赖。
 - `server.mjs` 是 HTTP 入口，`desktop.mjs` 管理桌面窗口及本地服务；后端在 `lib/`，前端在 `public/`，浏览器扩展在 `extension/`，部署模板在 `deploy/`。
-- 上游 LumaVision Muse 同步到 `b958c50`。后续做增量移植，不直接覆盖整个仓库。保留 PrismDesk 的单工作区权限、本地导出、桌面启动、浏览器扩展权限和 `/PrismDesk/` 子路径支持。不引入 LumaVision 的画廊或多用户系统。
+- 上游 LumaVision Muse 同步到 `4afe4ed`。后续做增量移植，不直接覆盖整个仓库。保留 PrismDesk 的单工作区权限、本地导出、桌面启动、浏览器扩展权限和 `/PrismDesk/` 子路径支持。不引入 LumaVision 的画廊或多用户系统。
 
 ## 修改与验证
 

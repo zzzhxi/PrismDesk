@@ -4,9 +4,12 @@ import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { skipBrowser, withBrowser } from './browser-fixture.mjs';
+import { SESSION_COOKIE } from '../lib/access-auth.mjs';
 import { createApp } from '../server.mjs';
 import { createMuseAccounts } from '../lib/muse-accounts.mjs';
 import {
+  MuseQuotaExhaustedError,
   extractMuseReplyMedia,
   filterNewAttachments,
   findChromiumBinary,
@@ -418,6 +421,261 @@ test('PrismDesk accepts arbitrary reference files as download-only attachments a
   const videoRun = runs.items.find(item => item.videos === 2);
   assert.ok(videoRun, 'should record 14s video as 2 quota units');
   assert.equal(videoRun.videoCount, 1);
+});
+
+function buildMp4DurationFixture(seconds) {
+  const ftyp = Buffer.from('000000146674797069736f6d0000020069736f6d', 'hex');
+  const mvhd = Buffer.alloc(108);
+  mvhd.writeUInt32BE(108, 0);
+  mvhd.write('mvhd', 4, 'ascii');
+  mvhd.writeUInt32BE(1000, 20); // timescale
+  mvhd.writeUInt32BE(Math.round(seconds * 1000), 24); // duration
+  const moov = Buffer.alloc(8 + mvhd.length);
+  moov.writeUInt32BE(moov.length, 0);
+  moov.write('moov', 4, 'ascii');
+  mvhd.copy(moov, 8);
+  const mdat = Buffer.alloc(16);
+  mdat.writeUInt32BE(16, 0);
+  mdat.write('mdat', 4, 'ascii');
+  return Buffer.concat([ftyp, mdat, moov]);
+}
+
+test('Muse extracts a repeated current-turn file link once and leaves an inline attachment marker', {
+  timeout: 25_000, skip: skipBrowser
+}, async t => {
+  const root = await mkdtemp(join(testRootParent, 'prismdesk-duplicate-artifact-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await withBrowser(root, 'http://127.0.0.1', SESSION_COOKIE + '=fixture', async page => {
+    await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: root });
+    const build = await page.js(`(() => {
+      document.body.innerHTML = '<main><div class="hatch-chat-groupable-bubble chat-user-bubble" data-luma-baseline>old</div><div id="old"></div><div class="hatch-chat-groupable-bubble chat-user-bubble">new</div><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg"><p>重新导出了 MP4。</p><p id="reply">也可以点这个链接打开：。</p></div></main>';
+      window.clicked = [];
+      const src = URL.createObjectURL(new Blob(['1234ftypisom']));
+      const append = (key, target, label, other) => {
+        const box = document.createElement('span');
+        box.dataset.testid = 'hatch-chat-attachment-presentation-file';
+        const a = document.createElement('a');
+        a.href = src;
+        a.download = 'clip.mp4';
+        a.textContent = label;
+        a.onclick = () => { window.clicked.push(key); };
+        if (other) {
+          a.download = 'other.mp4';
+          a.textContent = 'another name';
+        }
+        box.append(a);
+        if (target.id === 'reply') target.insertBefore(box, target.lastChild.splitText(target.lastChild.length - 1));
+        else target.append(box);
+        return box;
+      };
+      const main = document.querySelector('main');
+      append('history', document.querySelector('#old'), 'old');
+      append('inline', document.querySelector('#reply'), 'video');
+      append('duplicate', main, 'duplicate');
+      const ambiguous = append('ambiguous', main, 'other', true);
+      ambiguous.remove();  // A conflicting control appears only between poll and extraction.
+      window.insertConflict = () => main.append(ambiguous);
+      window.insertSameVideo = (first, alias = false) => {
+        const videoBox = document.createElement('div');
+        videoBox.dataset.testid = 'hatch-chat-attachment-presentation-video';
+        const v = document.createElement('video');
+        v.src = alias ? URL.createObjectURL(new Blob(['1234ftypisom'])) : src;
+        videoBox.append(v);
+        if (first) main.insertBefore(videoBox, document.querySelector('.hatch-agent-bubble-bg'));
+        else main.append(videoBox);
+        window.removeSameVideo = () => videoBox.remove();
+      };
+      const ref = document.createElement('a');
+      ref.textContent = '外部说明';
+      ref.href = 'https://example.invalid/instructions';
+      document.querySelector('#reply').append(' ', ref);
+      return true;
+    })()`);
+    assert.equal(build, true);
+    const reply = await waitForMuseReply(page, {
+      baseUserCount: 1, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 7000
+    });
+    assert.equal(reply.finalAtts.length, 1);
+    assert.match(reply.lastText, /链接打开：【Muse 附件】。 \[外部说明\]\(https:\/\/example\.invalid\/instructions\)/);
+    const delivered = await extractMuseReplyMedia(page, reply.finalAtts, root, { baseUserCount: 1, signal: AbortSignal.timeout(6500) });
+    assert.equal(delivered.missing, 0);
+    assert.equal(delivered.media.length, 1);
+    assert.equal(delivered.media[0].mime, 'video/mp4');
+    assert.equal(await readFile(delivered.media[0].tempPath, 'utf8'), '1234ftypisom');
+    assert.deepEqual(await page.js('window.clicked'), ['inline']);
+    for (const first of [false, true]) {
+      await page.js(`window.insertSameVideo(${first})`);
+      const mixed = await waitForMuseReply(page, {
+        baseUserCount: 1, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 6000
+      });
+      assert.equal(mixed.finalAtts.length, 1);
+      await page.js('window.removeSameVideo()');
+    }
+    await page.js('window.insertSameVideo(false, true)');
+    const aliases = await waitForMuseReply(page, {
+      baseUserCount: 1, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 6000
+    });
+    assert.equal(aliases.finalAtts.length, 2);
+    const uniqueMedia = await extractMuseReplyMedia(page, aliases.finalAtts, root, { baseUserCount: 1, signal: AbortSignal.timeout(9000) });
+    assert.equal(uniqueMedia.media.length, 1);
+    assert.equal(uniqueMedia.missing, 0);
+    await page.js('window.removeSameVideo(); window.clicked = []; window.insertConflict()');
+    const ambiguous = await extractMuseReplyMedia(page, reply.finalAtts, root, { baseUserCount: 1, signal: AbortSignal.timeout(4500) });
+    assert.equal(ambiguous.missing, 1);
+    assert.deepEqual(ambiguous.missingByStage, { file_control: 1 });
+    assert.equal(ambiguous.media.length, 0);
+    assert.deepEqual(await page.js('window.clicked'), []);
+  });
+});
+
+test('Muse media download binds its generated anchor name, ignoring unrelated files and events', async t => {
+  const root = await mkdtemp(join(testRootParent, 'prismdesk-expected-download-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bytes = buildMp4DurationFixture(5);
+  let onEvent;
+  let pickedName;
+  const page = {
+    onEvent(fn) { onEvent = fn; return () => { onEvent = null; }; },
+    async js(source) {
+      const match = /a\.download = '([0-9a-f-]{36})'/.exec(source);
+      assert.ok(match, 'expected controlled video anchor');
+      pickedName = match[1] + '.mp4';
+      // Simulate a background browser file arriving in the same polling batch.
+      await writeFile(join(root, 'downloads.htm'), Buffer.from('Cr24 fixture browser package'));
+      await writeFile(join(root, 'unrelated.mp4'), buildMp4DurationFixture(12));
+      onEvent({ method: 'Page.downloadWillBegin', params: { guid: 'unrelated', suggestedFilename: 'unrelated.mp4' } });
+      onEvent({ method: 'Page.downloadProgress', params: { guid: 'unrelated', state: 'completed' } });
+      await writeFile(join(root, pickedName), bytes);
+      return 'anchor';
+    }
+  };
+  const { media, missing } = await extractMuseReplyMedia(page, [{ tid: 'video', src: 'blob:fixture', vSrc: 'blob:fixture' }], root, {
+    signal: AbortSignal.timeout(7000)
+  });
+  assert.equal(missing, 0);
+  assert.equal(media.length, 1);
+  assert.equal(media[0].tempPath, join(root, pickedName));
+  assert.deepEqual(await readFile(media[0].tempPath), bytes);
+  assert.equal(media[0].duration, 5);
+});
+
+test('Muse native download correlates CDP filenames and ignores background packages without events', async t => {
+  for (const withEvents of [false, true]) {
+    const root = await mkdtemp(join(testRootParent, 'prismdesk-native-download-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const bytes = buildMp4DurationFixture(5);
+    const filename = '交付成片.mp4';
+    let emit;
+    const page = {
+      onEvent(fn) { emit = fn; return () => { emit = null; }; },
+      async js(source) {
+        assert.ok(source.includes('const matches ='));
+        await writeFile(join(root, 'downloads.htm'), Buffer.from('Cr24 fixture browser package'));
+        await writeFile(join(root, filename), bytes);
+        if (withEvents) {
+          await writeFile(join(root, 'unrelated.mp4'), buildMp4DurationFixture(10));
+          emit({ method: 'Browser.downloadWillBegin', params: { guid: 'native-artifact', suggestedFilename: filename } });
+          emit({ method: 'Browser.downloadProgress', params: { guid: 'native-artifact', state: 'completed' } });
+        }
+        return 'direct';
+      }
+    };
+    const out = await extractMuseReplyMedia(page, [{ fileCard: 'fixture-direct' }], root, { signal: AbortSignal.timeout(6500) });
+    assert.equal(out.missing, 0, JSON.stringify(out.missingByStage));
+    assert.equal(out.media.length, 1);
+    assert.equal(out.media[0].name, filename);
+    assert.equal(out.media[0].type, 'video');
+    assert.deepEqual(await readFile(out.media[0].tempPath), bytes);
+  }
+});
+
+test('Muse waits for a delayed attachment after a resend, but completes ordinary text promptly', {
+  timeout: 28_000, skip: skipBrowser
+}, async t => {
+  const root = await mkdtemp(join(testRootParent, 'prismdesk-late-artifact-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { MUSE_PAGE_INIT_JS } = await import('../lib/muse-engine.mjs');
+  await withBrowser(root, 'http://127.0.0.1', SESSION_COOKIE + '=fixture', async page => {
+    await page.js(MUSE_PAGE_INIT_JS);
+    const opts = { baseUserCount: 0, baseAgentCount: 0, baselineSrcs: new Set(), timeoutMs: 7000 };
+    const setReply = text => page.js(`(text => {
+      document.body.innerHTML = '<main><div class="hatch-chat-groupable-bubble chat-user-bubble">new</div><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg"></div></main>';
+      document.querySelector('.hatch-agent-bubble-bg').textContent = text;
+    })(${JSON.stringify(text)})`);
+    await setReply('这是普通文字回复。');
+    assert.deepEqual((await waitForMuseReply(page, opts)).finalAtts, []);
+    await setReply('在这里，刚才那条可能没显示出来，我重新发一次。');
+    await page.js(`setTimeout(() => {
+      const box = document.createElement('span');
+      box.dataset.testid = 'hatch-chat-attachment-presentation-file';
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(['1234ftypisom']));
+      a.download = 'delayed.mp4';
+      a.textContent = 'delayed';
+      box.append(a);
+      document.querySelector('main').append(box);
+    }, 6200)`);
+    const reply = await waitForMuseReply(page, { ...opts, timeoutMs: 15500 });
+    assert.match(reply.lastText, /重新发一次/);
+    assert.equal(reply.finalAtts.length, 1);
+  });
+});
+
+test('Muse composer sends plain messages and stale client options cannot override quota failover', {
+  timeout: 20_000, skip: skipBrowser
+}, async t => {
+  const turns = [];
+  const driver = {
+    async runTurn(options) {
+      turns.push({ id: options.account.id, prompt: options.prompt, hasFlag: Object.hasOwn(options, 'singleAttempt') });
+      if (turns.length === 1) {
+        const err = new MuseQuotaExhaustedError();
+        err.promptSent = true;
+        throw err;
+      }
+      return { text: 'Mock normal reply.', media: [] };
+    }
+  };
+  const { app, storageRoot, baseUrl } = await setupApp(t, { driver, accessPassword: 'fixture' });
+  const { user, token } = await app.auth.login('fixture');
+  const chat = app.museChat;
+  await chat.saveConfig({ enabled: true, memoryIsolationGuard: false });
+  await chat.accounts.importAccounts({ mode: 'batch', batchText: 'Trial A | hatch_sess=trial-a\nTrial B | hatch_sess=trial-b' });
+  const thread = await chat.createThread(user);
+  await withBrowser(storageRoot, baseUrl, SESSION_COOKIE + '=' + token, async (page, until) => {
+    await page.send('Page.navigate', { url: baseUrl + '/#thread/' + thread.id });
+    await until(() => page.js('!document.querySelector("[data-mc-send]").disabled').catch(() => false), 'composer did not load');
+    for (const width of [1280, 390]) {
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height: 850, deviceScaleFactor: 1, mobile: width < 500 });
+      assert.equal(await page.js('!!document.querySelector("[data-mc-single-attempt]")'), false);
+      assert.equal(await page.js('document.querySelector("[data-mc-send]").getClientRects().length > 0'), true);
+    }
+    await page.js(`(() => {
+      const realFetch = window.fetch;
+      window.sentMessages = [];
+      window.fetch = (url, opts) => {
+        if (opts?.method === 'POST' && String(url).endsWith('/messages')) {
+          const message = JSON.parse(opts.body);
+          window.sentMessages.push(message);
+          // Simulate a previously loaded client at the HTTP boundary.
+          opts = { ...opts, body: JSON.stringify({ ...message, singleAttempt: true }) };
+        }
+        return realFetch(url, opts);
+      };
+      document.querySelector("[data-mc-input]").value = "Normal turn";
+      document.querySelector("[data-mc-send]").click();
+    })()`);
+    await until(() => turns.length > 0, 'message not sent');
+    const done = await until(async () => {
+      const result = await chat.getThread(user, thread.id);
+      return result.thread.status === 'idle' && result;
+    }, 'conversation did not finish');
+    assert.equal(done.thread.messages.at(-1).stage, 'completed');
+    assert.deepEqual(await page.js('window.sentMessages'), [{ text: 'Normal turn', skillIds: [] }]);
+    assert.equal(turns.length, 2);
+    assert.notEqual(turns[0].id, turns[1].id);
+    assert.ok(turns.every(turn => turn.prompt === 'Normal turn' && !turn.hasFlag));
+  });
 });
 
 test('validateAttachment rejects spoofed image extensions and engine helpers handle fileCard, previewVideo, and Windows filenames', async t => {
